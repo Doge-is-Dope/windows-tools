@@ -11,7 +11,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use windows_tools_core::{Lease, Revocation, Target, Toolset};
+use windows_tools_core::{Lease, Revocation, Target, Toolset, files::Files};
 
 const USAGE: &str =
     "Use --install <IPv4>: once, as the session's user; the host then starts at each sign-in.";
@@ -104,6 +104,7 @@ async fn serve(state: tls::State, address: &str) -> Result<(), Failure> {
         }
     });
     let origin = format!("https://{address}:{}", tls::PORT);
-    let adapter = mcp::Adapter::new(tools, origin, browser::relay(), &state.token);
+    let files = Files::new(tls::files_root()?);
+    let adapter = mcp::Adapter::new(tools, origin, browser::relay(), files, &state.token);
     tls::serve(mcp::router(adapter), address.parse()?, state.identity).await
 }

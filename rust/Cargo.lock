@@ -1294,7 +1294,7 @@ dependencies = [
 
 [[package]]
 name = "windows-tools-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1302,7 +1302,7 @@ dependencies = [
 
 [[package]]
 name = "windows-tools-host"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "hyper",
@@ -1317,6 +1317,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
+ "tower",
  "uuid",
  "windows-sys 0.61.2",
  "windows-tools-core",

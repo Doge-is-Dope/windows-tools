@@ -93,10 +93,21 @@ fn make_private(directory: &Path) -> io::Result<()> {
 /// The port the host serves on.
 pub const PORT: u16 = 8767;
 
+/// The host's folder in this user's local app data.
+fn own() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let local = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set.")?;
+    Ok(PathBuf::from(local).join("WindowsTools"))
+}
+
 /// Where this user's token, certificate and key are kept.
 fn directory() -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let local = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set.")?;
-    Ok(PathBuf::from(local).join("WindowsTools").join("state"))
+    Ok(own()?.join("state"))
+}
+
+/// Where files a controller places for this user go: beside the state, in local app data, which
+/// by default only the user and administrators can read. Not in Documents, which OneDrive may sync.
+pub fn files_root() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    Ok(own()?.join("files"))
 }
 
 /// What the host serves with, as `--install` made it.

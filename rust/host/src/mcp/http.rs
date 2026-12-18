@@ -1,19 +1,20 @@
-//! HTTP surface of the MCP adapter: `/mcp` and `/connector/control`.
+//! HTTP surface of the MCP adapter: `/mcp`, `/connector/control` and `/connector/files`.
 use super::{Adapter, handler::Handler};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Request as HttpRequest, State},
+    body::Bytes,
+    extract::{DefaultBodyLimit, Query, Request as HttpRequest, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response as HttpResponse},
-    routing::post,
+    routing::{post, put},
 };
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
-use windows_tools_core::{Control, Response, RpcError, Target};
+use std::sync::{Arc, atomic::AtomicBool};
+use windows_tools_core::{Control, Response, RpcError, Target, files::MAX_BYTES};
 
 pub fn router(adapter: Arc<Adapter>) -> Router {
     let handler = Handler {
@@ -40,22 +41,31 @@ pub fn router(adapter: Arc<Adapter>) -> Router {
             "/connector/control",
             post(control).layer(DefaultBodyLimit::max(16 * 1024)),
         )
+        .route(
+            "/connector/files",
+            put(place).layer(DefaultBodyLimit::max(MAX_BYTES as usize)),
+        )
         .with_state(adapter.clone())
         .layer(middleware::from_fn_with_state(adapter, guard))
 }
 
-/// Browser Origins are refused, and every route needs the token.
+/// Browser Origins are refused, requests must name the address the host serves on, and every
+/// route needs the token.
 async fn guard(
     State(adapter): State<Arc<Adapter>>,
     request: HttpRequest,
     next: Next,
 ) -> HttpResponse {
-    if request
-        .headers()
+    let headers = request.headers();
+    if headers
         .get(header::ORIGIN)
         .is_some_and(|v| v.to_str().ok() != Some(adapter.origin.as_str()))
     {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    if host != adapter.origin.strip_prefix("https://") {
+        return StatusCode::BAD_REQUEST.into_response();
     }
     match bearer(request.headers()) {
         None => challenge(None),
@@ -99,13 +109,8 @@ struct Request {
 /// Lease lifecycle for the connector, outside the model's tool list.
 async fn control(
     State(adapter): State<Arc<Adapter>>,
-    headers: HeaderMap,
     Json(request): Json<Request>,
 ) -> Result<Json<Response>, StatusCode> {
-    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
-    if host != adapter.origin.strip_prefix("https://") {
-        return Err(StatusCode::BAD_REQUEST);
-    }
     let valid = request.version == 1
         && !request.id.trim().is_empty()
         && request.id.len() <= 128
@@ -127,4 +132,43 @@ async fn control(
         )),
     };
     Ok(Json(Response::new(request.id, result)))
+}
+
+/// A file to place: where, and for which session and lease. A request missing any of them gets
+/// HTTP 400 before this runs.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Placing {
+    folder: String,
+    name: String,
+    host_instance: String,
+    control_epoch: u64,
+}
+
+/// Places the body as a file, only under the lease and one action at a time, like a command.
+/// A file already there is kept; the result says so.
+async fn place(
+    State(adapter): State<Arc<Adapter>>,
+    Query(placing): Query<Placing>,
+    body: Bytes,
+) -> Json<Response> {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let target = Target {
+        host_instance: placing.host_instance.clone(),
+        control_epoch: placing.control_epoch,
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let left = AtomicBool::new(false);
+        adapter.tools.gated(Some(target), &left, |_| {
+            adapter.files.put(&placing.folder, &placing.name, &body)
+        })
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(RpcError::unknown(
+            "internal_error",
+            "The outcome is unknown; check whether the file is there.",
+        ))
+    });
+    Json(Response::new(id, result))
 }

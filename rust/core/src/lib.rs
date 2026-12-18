@@ -7,6 +7,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+pub mod files;
 pub mod output;
 pub mod relay;
 
@@ -215,12 +216,13 @@ impl Control {
         })
     }
 }
-pub const CAPABILITIES: [&str; 5] = [
+pub const CAPABILITIES: [&str; 6] = [
     "describe",
     "control.resume",
     "control.heartbeat",
     "control.takeover",
     "exec.run",
+    "files.put",
 ];
 
 pub struct Toolset {

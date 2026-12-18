@@ -1,4 +1,5 @@
-"""A test client for the host: MCP for tools, the connector route for the lease. Standard library only; not an SDK."""
+"""A test client for the host: MCP for tools (stateless, 2026-07-28: no handshake), the connector routes for the lease
+and for files. Standard library only; not an SDK."""
 from __future__ import annotations
 
 import hashlib
@@ -7,10 +8,16 @@ import json
 import ssl
 import threading
 import uuid
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
-PROTOCOL = "2025-11-25"
+PROTOCOL = "2026-07-28"
 TARGET_META = "windows-tools/target"
+# What every MCP request says about the client, in its _meta.
+CLIENT = {
+    "io.modelcontextprotocol/protocolVersion": PROTOCOL,
+    "io.modelcontextprotocol/clientInfo": {"name": "windows-tools-tests", "version": "1"},
+    "io.modelcontextprotocol/clientCapabilities": {},
+}
 
 
 class HostError(RuntimeError):
@@ -36,10 +43,22 @@ class Client:
         self._context = ssl.create_default_context()
         self._context.check_hostname, self._context.verify_mode = False, ssl.CERT_NONE
         self.target: dict | None = None
-        self._ready = False
 
     def post(self, path: str, body: dict, timeout: float | None = None) -> tuple[int, dict]:
-        """A POST as the host sees it: its status and JSON, 4xx included. The token goes only to the pinned host."""
+        """A JSON POST as the host sees it: its status and JSON, 4xx included. An MCP request also names its method and
+        tool in headers."""
+        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        if path == "/mcp":
+            headers["Mcp-Method"] = body["method"]
+            if body["method"] == "tools/call":
+                headers["Mcp-Name"] = body["params"]["name"]
+        status, text = self.send("POST", path, json.dumps(body, ensure_ascii=False).encode(), headers, timeout)
+        if status >= 400:
+            return status, {}
+        return status, json.loads(text) if text else {}
+
+    def send(self, method: str, path: str, body: bytes | None, headers: dict, timeout: float | None = None) -> tuple[int, str]:
+        """One request as the host sees it: its status and text. The token goes only to the pinned host."""
         address = urlsplit(self.url)
         connection = http.client.HTTPSConnection(address.hostname, address.port, timeout=timeout or self.timeout,
                                                  context=self._context)
@@ -49,9 +68,8 @@ class Client:
             self.fingerprint = self.fingerprint or seen
             if seen != self.fingerprint:
                 raise HostError("certificate_changed", "The host's certificate is not the pinned one.")
-            connection.request("POST", path, json.dumps(body, ensure_ascii=False).encode(), {
-                "Authorization": "Bearer " + self.token, "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": PROTOCOL,
+            connection.request(method, path, body, {
+                "Authorization": "Bearer " + self.token, "MCP-Protocol-Version": PROTOCOL, **headers,
             })
             response = connection.getresponse()
             text = response.read().decode()
@@ -59,9 +77,7 @@ class Client:
             raise HostError("transport_error", str(error)) from None
         finally:
             connection.close()
-        if response.status >= 400:
-            return response.status, {}
-        return response.status, json.loads(text) if text else {}
+        return response.status, text
 
     def _mcp(self, method: str, params: dict, timeout: float | None = None) -> dict:
         status, reply = self.post("/mcp", {"jsonrpc": "2.0", "id": uuid.uuid4().hex, "method": method, "params": params}, timeout)
@@ -70,23 +86,14 @@ class Client:
         return reply["result"]
 
     def tools(self) -> list[dict]:
-        self._initialize()
-        return self._mcp("tools/list", {})["tools"]
+        return self._mcp("tools/list", {"_meta": CLIENT})["tools"]
 
     def call(self, tool: str, arguments: dict | None = None, timeout: float | None = None) -> dict:
         """One tool call for the selected target; the host's result, or HostError with its code."""
-        self._initialize()
-        params: dict = {"name": tool, "arguments": arguments or {}}
+        params: dict = {"name": tool, "arguments": arguments or {}, "_meta": dict(CLIENT)}
         if self.target is not None and tool != "windows_describe":
-            params["_meta"] = {TARGET_META: self.target}
+            params["_meta"][TARGET_META] = self.target
         return _result(self._mcp("tools/call", params, timeout).get("structuredContent") or {})
-
-    def _initialize(self) -> None:
-        if not self._ready:
-            self._mcp("initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
-                                     "clientInfo": {"name": "windows-tools-tests", "version": "1"}})
-            self.post("/mcp", {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
-            self._ready = True
 
     def describe(self) -> dict:
         result = self.call("windows_describe")
@@ -95,6 +102,17 @@ class Client:
 
     def run(self, command: str, timeout_ms: int = 30000) -> dict:
         return self.call("windows_exec_run", {"command": command, "timeoutMs": timeout_ms}, timeout_ms / 1000 + 20)
+
+    def put_file(self, folder: str, name: str, data: bytes) -> dict:
+        """Places a file for the selected target's lease, unless one of its name is there; its full path and whether it
+        was written."""
+        query = urlencode({"folder": folder, "name": name, "hostInstance": self.target["hostInstance"],
+                           "controlEpoch": self.target["controlEpoch"]})
+        status, text = self.send("PUT", f"/connector/files?{query}", data,
+                                 {"Content-Type": "application/octet-stream", "Content-Length": str(len(data))})
+        if status != 200:
+            raise HostError("http_error", f"HTTP {status}")
+        return _result(json.loads(text))
 
     def control(self, method: str) -> dict:
         """A lease call for the selected target. The host's reply selects the target that follows it."""

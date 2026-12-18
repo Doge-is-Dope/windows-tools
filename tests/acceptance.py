@@ -1,4 +1,4 @@
-"""Acceptance against a running host on Windows: commands, the lease and who is let in.
+"""Acceptance against a running host on Windows: commands, files, the lease and who is let in.
 
     python tests/acceptance.py 'https://<token>@<IPv4>:8767/<certificate SHA-256>'
 
@@ -125,6 +125,28 @@ def check_lease(make) -> list[str]:
     return passed
 
 
+def check_files(make) -> list[str]:
+    """Placing a file: only under the lease, never replacing one, refusing names Windows reads another way."""
+    passed = []
+    client = make()
+    folder, name = 'acceptance-' + str(int(time.time())), '報價 report.txt'
+    client.describe()
+    expect_error(lambda: client.put_file(folder, name, b'x'), 'human_control')
+    passed.append('Without the lease no file is placed')
+    with Lease(client) as held:
+        placed = held.put_file(folder, name, 'first 長頸鹿'.encode())
+        assert placed['written'] is True and placed['path'].endswith(f'\\WindowsTools\\files\\{folder}\\{name}'), placed
+        assert held.put_file(folder, name, b'second') == {**placed, 'written': False}
+        read = held.run(f"Get-Content -Encoding UTF8 -LiteralPath '{placed['path']}'")
+        assert read['output'].strip() == 'first 長頸鹿', read
+        passed.append('A placed file is there whole for the session, and a second one of its name changes nothing')
+        for refused in ('CON', 'a:stream.txt', 'report.', '..', 'a\u202efdp.exe'):
+            expect_error(lambda: held.put_file(folder, refused, b'x'), 'invalid_arguments')
+        passed.append('Names Windows reads another way are refused')
+        held.run(f"Remove-Item -Recurse -LiteralPath '{placed['path'].rsplit(chr(92), 1)[0]}'")
+    return passed
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('line', help='the line --install printed: https://<token>@<IPv4>:8767/<certificate SHA-256>')
@@ -141,6 +163,7 @@ def main(argv=None):
     if description.get('interactiveDesktop') is not True:
         parser.error('The Windows session is locked or disconnected.')
     passed = check_lease(make)
+    passed += check_files(make)
     client = make()
     with Lease(client) as held:
         passed += check_run(held)

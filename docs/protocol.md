@@ -1,7 +1,8 @@
 # Protocol
 
-The host serves one Windows session over HTTPS. A controller reaches it on two routes with one bearer token:
-`/mcp` for the tools a model may call, and `/connector/control` for the lease, which a model never sees.
+The host serves one Windows session over HTTPS. A controller reaches it on three routes with one bearer token:
+`/mcp` for the tools a model may call, `/connector/control` for the lease, and `/connector/files` to place files, such
+as a conversation's attachments. A model never sees the last two.
 
 ## Methods
 
@@ -14,6 +15,7 @@ The host serves one Windows session over HTTPS. A controller reaches it on two r
 | `control.heartbeat` | none | Renews the lease |
 | `control.takeover` | none | Hands the session back to the human and stops what is running |
 | `exec.run` | `windows_exec_run` | Runs one PowerShell command to its end and returns how it ended and what it printed |
+| `files.put` | none | Places a file for the session's user (see below) |
 | none | `browser_*` | Relayed to Chrome DevTools MCP, when installed (see below) |
 
 To add a tool: give `Toolset` a method for it, list it in `rust/host/src/mcp/catalog.rs` with its schema, and call
@@ -39,8 +41,10 @@ A lease call is a POST to `/connector/control`:
 ```
 
 and answers `{"id", "result", "error"}`. A tool call is MCP `tools/call` on `/mcp` (Streamable HTTP, JSON
-responses), with the target in `_meta["windows-tools/target"]`; a call without one is made for the current
-target. The same envelope comes back as
+responses, protocol version 2026-07-28), with the target in `_meta["windows-tools/target"]`; a call without one is
+made for the current target. There is no handshake: each request carries `MCP-Protocol-Version`, `Mcp-Method` and,
+for a tool call, `Mcp-Name` headers, and its `_meta` names the protocol version and the client's capabilities. A
+request missing them gets HTTP 400 and runs nothing. The same envelope comes back as
 `structuredContent`, with `isError` set when `error` is.
 
 An error carries `code`, `message` and `delivery`. `not_sent` means the call surely did not run. `unknown` means
@@ -59,6 +63,22 @@ stderr in the order they arrived, the last 64 KiB), `outputTruncated`, and `erro
 with `exitCode` null, or null. The exit code is that of
 `powershell -Command` for the same text, except that a program's own code is kept: non-zero only when the last
 statement failed. One command runs at a time; a second waits for the first to end.
+
+## Files
+
+`PUT /connector/files?folder=<f>&name=<n>&hostInstance=<h>&controlEpoch=<e>` with the file's bytes as the body
+(at most 32 MiB, else HTTP 413) places it as `%LOCALAPPDATA%\WindowsTools\files\<folder>\<name>`, in the user's
+local app data, which by default only the user and administrators can read. A request missing a query field gets
+HTTP 400. Like a command, it runs only
+under the lease for that target, one action at a time, and answers the lease call's envelope with `result`
+`{"path", "written"}`. A file of that name already there is kept as it is (`written` false, the same `path`), so
+what the user or an agent changed in it stays. The name appears only once the file is whole.
+
+`folder` is 1 to 64 letters, digits, `-` or `_`. A `name` is one file name, refused (`invalid_arguments`) rather than
+renamed when Windows could read it another way: `.` or `..`, a character Windows forbids (`< > : " / \ | ? *` or a
+control character, so no drive, path or alternate stream), a trailing dot or space, a device name (`CON`, `NUL`,
+`COM1` and the like, with any extension), an invisible or direction character, or a full path over 259 characters.
+A folder that is a link or junction is refused. Files stay until the user removes them.
 
 ## Browser tools
 

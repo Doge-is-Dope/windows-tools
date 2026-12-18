@@ -75,10 +75,12 @@ controller:
 1. Calls the `windows_describe` tool on `/mcp` to get the session's target, then `control.resume` with it on
    `/connector/control` to take the lease.
 2. Sends `control.heartbeat` on `/connector/control` every second or two. The lease ends 5 seconds after the last one.
-3. Calls the MCP tools on `/mcp` while it holds the lease.
+3. Calls the MCP tools on `/mcp` while it holds the lease, and may place files, such as attachments, through
+   `/connector/files`.
 4. Sends `control.takeover` to hand the desktop back.
 
-The [protocol](docs/protocol.md) has the calls, their errors and what `windows_exec_run` returns.
+`/mcp` speaks MCP 2026-07-28 without a handshake. The [protocol](docs/protocol.md) has the calls, their errors, what
+`windows_exec_run` returns and how files are placed.
 
 ## How it runs
 
