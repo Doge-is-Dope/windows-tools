@@ -57,8 +57,10 @@ class Client:
             return status, {}
         return status, json.loads(text) if text else {}
 
-    def send(self, method: str, path: str, body: bytes | None, headers: dict, timeout: float | None = None) -> tuple[int, str]:
-        """One request as the host sees it: its status and text. The token goes only to the pinned host."""
+    def send(self, method: str, path: str, body: bytes | None, headers: dict, timeout: float | None = None,
+             raw: bool = False) -> tuple[int, str | bytes]:
+        """One request as the host sees it: its status and text, or bytes if `raw`. The token goes only to the pinned
+        host."""
         address = urlsplit(self.url)
         connection = http.client.HTTPSConnection(address.hostname, address.port, timeout=timeout or self.timeout,
                                                  context=self._context)
@@ -72,7 +74,8 @@ class Client:
                 "Authorization": "Bearer " + self.token, "MCP-Protocol-Version": PROTOCOL, **headers,
             })
             response = connection.getresponse()
-            text = response.read().decode()
+            data = response.read()
+            text = data if raw else data.decode()
         except (OSError, http.client.HTTPException) as error:
             raise HostError("transport_error", str(error)) from None
         finally:
@@ -113,6 +116,29 @@ class Client:
         if status != 200:
             raise HostError("http_error", f"HTTP {status}")
         return _result(json.loads(text))
+
+    def make_folder(self, folder: str) -> dict:
+        """Makes the folder files are put in and taken from, if it is missing; its full path."""
+        status, text = self.send("PUT", f"/connector/files?{self._filing(folder)}", b"",
+                                 {"Content-Type": "application/octet-stream", "Content-Length": "0"})
+        if status != 200:
+            raise HostError("http_error", f"HTTP {status}")
+        return _result(json.loads(text))
+
+    def get_file(self, folder: str, name: str) -> bytes:
+        """A file's bytes from the folder, for the selected target's lease."""
+        status, body = self.send("GET", f"/connector/files?{self._filing(folder, name)}", None, {}, raw=True)
+        if status == 200:
+            return body
+        try:
+            _result(json.loads(body))
+        except ValueError:
+            pass
+        raise HostError("http_error", f"HTTP {status}")
+
+    def _filing(self, folder: str, name: str | None = None) -> str:
+        return urlencode({"folder": folder, **({"name": name} if name is not None else {}),
+                          "hostInstance": self.target["hostInstance"], "controlEpoch": self.target["controlEpoch"]})
 
     def control(self, method: str) -> dict:
         """A lease call for the selected target. The host's reply selects the target that follows it."""

@@ -14,7 +14,7 @@ use rmcp::transport::streamable_http_server::{
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, atomic::AtomicBool};
-use windows_tools_core::{Control, Response, RpcError, Target, files::MAX_BYTES};
+use windows_tools_core::{Control, Response, RpcError, Target, files::MAX_BYTES, invalid};
 
 pub fn router(adapter: Arc<Adapter>) -> Router {
     let handler = Handler {
@@ -43,7 +43,9 @@ pub fn router(adapter: Arc<Adapter>) -> Router {
         )
         .route(
             "/connector/files",
-            put(place).layer(DefaultBodyLimit::max(MAX_BYTES as usize)),
+            put(place)
+                .get(take)
+                .layer(DefaultBodyLimit::max(MAX_BYTES as usize)),
         )
         .with_state(adapter.clone())
         .layer(middleware::from_fn_with_state(adapter, guard))
@@ -134,34 +136,45 @@ async fn control(
     Ok(Json(Response::new(request.id, result)))
 }
 
-/// A file to place: where, and for which session and lease. A request missing any of them gets
-/// HTTP 400 before this runs.
+/// A file to place or take: where, and for which session and lease. A request missing any but the
+/// name gets HTTP 400 before this runs. A PUT without a name makes the folder.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Placing {
+struct Filing {
     folder: String,
-    name: String,
+    name: Option<String>,
     host_instance: String,
     control_epoch: u64,
 }
 
-/// Places the body as a file, only under the lease and one action at a time, like a command.
-/// A file already there is kept; the result says so.
+impl Filing {
+    fn target(&self) -> Target {
+        Target {
+            host_instance: self.host_instance.clone(),
+            control_epoch: self.control_epoch,
+        }
+    }
+}
+
+/// Places the body as a file, or makes the folder, only under the lease and one action at a time,
+/// like a command. A file already there is kept; the result says so.
 async fn place(
     State(adapter): State<Arc<Adapter>>,
-    Query(placing): Query<Placing>,
+    Query(filing): Query<Filing>,
     body: Bytes,
 ) -> Json<Response> {
     let id = uuid::Uuid::new_v4().simple().to_string();
-    let target = Target {
-        host_instance: placing.host_instance.clone(),
-        control_epoch: placing.control_epoch,
-    };
     let result = tokio::task::spawn_blocking(move || {
         let left = AtomicBool::new(false);
-        adapter.tools.gated(Some(target), &left, |_| {
-            adapter.files.put(&placing.folder, &placing.name, &body)
-        })
+        adapter
+            .tools
+            .gated(Some(filing.target()), &left, |_| match &filing.name {
+                Some(name) => adapter.files.put(&filing.folder, name, &body),
+                None if body.is_empty() => adapter.files.folder(&filing.folder),
+                None => Err(invalid(
+                    "A file needs a name; a request without one only makes the folder.",
+                )),
+            })
     })
     .await
     .unwrap_or_else(|_| {
@@ -171,4 +184,34 @@ async fn place(
         ))
     });
     Json(Response::new(id, result))
+}
+
+/// A file's bytes, only under the lease and one action at a time: HTTP 200 with the bytes, or 422
+/// with the lease call's envelope saying why not.
+async fn take(State(adapter): State<Arc<Adapter>>, Query(filing): Query<Filing>) -> HttpResponse {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let taken = tokio::task::spawn_blocking(move || {
+        let left = AtomicBool::new(false);
+        adapter
+            .tools
+            .gated(Some(filing.target()), &left, |_| match &filing.name {
+                Some(name) => adapter.files.get(&filing.folder, name),
+                None => Err(invalid("Name the file to take.")),
+            })
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(RpcError::unsent(
+            "internal_error",
+            "The file was not taken.",
+        ))
+    });
+    match taken {
+        Ok(data) => data.into_response(), // application/octet-stream
+        Err(error) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(Response::new(id, Err(error))),
+        )
+            .into_response(),
+    }
 }

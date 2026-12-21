@@ -216,13 +216,14 @@ impl Control {
         })
     }
 }
-pub const CAPABILITIES: [&str; 6] = [
+pub const CAPABILITIES: [&str; 7] = [
     "describe",
     "control.resume",
     "control.heartbeat",
     "control.takeover",
     "exec.run",
     "files.put",
+    "files.get",
 ];
 
 pub struct Toolset {
@@ -320,12 +321,12 @@ impl Toolset {
     /// One action at a time, and only under the lease: for `target`, or for the one current
     /// when the call arrives. `left` says the caller stopped waiting: the action is refused if
     /// it has not started and told to stop if it is running. The lease is not touched.
-    pub fn gated(
+    pub fn gated<T>(
         &self,
         target: Option<Target>,
         left: &AtomicBool,
-        work: impl FnOnce(&dyn Fn() -> bool) -> RpcResult,
-    ) -> RpcResult {
+        work: impl FnOnce(&dyn Fn() -> bool) -> Result<T, RpcError>,
+    ) -> Result<T, RpcError> {
         let target = target.unwrap_or_else(|| self.target());
         self.selected(&target)?;
         let _operation = self.operations.lock().unwrap();

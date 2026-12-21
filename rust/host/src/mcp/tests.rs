@@ -125,3 +125,63 @@ async fn a_file_is_placed_only_under_the_lease_and_never_replaced() {
     let (_, bad) = send(adapter.clone(), put(&held.replace("report.xlsx", "CON"))).await;
     assert_eq!(bad["error"]["code"], "invalid_arguments");
 }
+
+#[tokio::test]
+async fn a_file_is_taken_only_under_the_lease_from_a_folder_made_for_the_user() {
+    let adapter = adapter();
+    let make = |uri: &str| {
+        request(Method::PUT, uri)
+            .header("content-length", "0")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let get = |uri: &str| request(Method::GET, uri).body(Body::empty()).unwrap();
+    let folder = "/connector/files?folder=t1&hostInstance=instance&controlEpoch=0";
+    let (status, refused) = send(adapter.clone(), make(folder)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(refused["error"]["code"], "human_control");
+    let file = "/connector/files?folder=t1&name=%E5%A0%B1%E5%83%B9.xlsx&hostInstance=instance&controlEpoch=0";
+    let (status, refused) = send(adapter.clone(), get(file)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(refused["error"]["code"], "human_control");
+
+    assert!(adapter.tools.lease.resume(0)); // the agent holds the lease, in epoch 1
+    let held = |uri: &str| uri.replace("controlEpoch=0", "controlEpoch=1");
+    let (_, made) = send(adapter.clone(), make(&held(folder))).await;
+    let path = std::path::PathBuf::from(made["result"]["path"].as_str().unwrap());
+    assert!(path.ends_with("t1"), "{made}");
+    std::fs::write(path.join("報價.xlsx"), "PK sheet").unwrap();
+
+    let response = router(adapter.clone())
+        .oneshot(get(&held(file)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/octet-stream"
+    );
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(&body[..], "PK sheet".as_bytes());
+
+    let (status, missing) =
+        send(adapter.clone(), get(&held(&file.replace("%E5%A0%B1", "x")))).await;
+    assert_eq!(
+        (status, missing["error"]["code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("file_not_found"))
+    );
+    let (status, nameless) = send(adapter.clone(), get(&held(folder))).await;
+    assert_eq!(
+        (status, nameless["error"]["code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_arguments"))
+    );
+    let (_, bodied) = send(
+        adapter.clone(),
+        request(Method::PUT, &held(folder))
+            .header("content-length", "1")
+            .body(Body::from("x"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(bodied["error"]["code"], "invalid_arguments"); // a body needs a name
+}

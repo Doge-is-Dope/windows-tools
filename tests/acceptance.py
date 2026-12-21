@@ -126,7 +126,8 @@ def check_lease(make) -> list[str]:
 
 
 def check_files(make) -> list[str]:
-    """Placing a file: only under the lease, never replacing one, refusing names Windows reads another way."""
+    """Placing and taking files: only under the lease, never replacing one, refusing names Windows reads another way,
+    taking only regular files."""
     passed = []
     client = make()
     folder, name = 'acceptance-' + str(int(time.time())), '報價 report.txt'
@@ -142,8 +143,38 @@ def check_files(make) -> list[str]:
         passed.append('A placed file is there whole for the session, and a second one of its name changes nothing')
         for refused in ('CON', 'a:stream.txt', 'report.', '..', 'a\u202efdp.exe'):
             expect_error(lambda: held.put_file(folder, refused, b'x'), 'invalid_arguments')
+            expect_error(lambda: held.get_file(folder, refused), 'invalid_arguments')
         passed.append('Names Windows reads another way are refused')
-        held.run(f"Remove-Item -Recurse -LiteralPath '{placed['path'].rsplit(chr(92), 1)[0]}'")
+        assert held.get_file(folder, name) == 'first 長頸鹿'.encode()
+        saved = held.make_folder(folder)['path']
+        assert saved == placed['path'].rsplit(chr(92), 1)[0], saved
+        held.run(f"Set-Content -Encoding UTF8 -NoNewline -LiteralPath '{saved}\\made 表.txt' -Value '使用者存的'")
+        assert held.get_file(folder, 'made 表.txt').decode('utf-8-sig') == '使用者存的'
+        expect_error(lambda: held.get_file(folder, 'missing.txt'), 'file_not_found')
+        # A junction and a link to a throwaway folder of the test's own, removed by themselves first: a recursive
+        # removal can follow a junction into its target.
+        target = held.run('[IO.Path]::GetTempPath()')['output'].strip().rstrip(chr(92)) + f'\\{folder}-target'
+        held.run(f"New-Item -ItemType Directory -Force -Path '{target}' | Out-Null; "
+                 f"Set-Content -LiteralPath '{target}\\secret.txt' -Value 'not for the controller'; "
+                 f"New-Item -ItemType Directory -Path '{saved}\\inner' | Out-Null; "
+                 f"New-Item -ItemType Junction -Path '{saved}\\elsewhere' -Target '{target}' | Out-Null; "
+                 f"New-Item -ItemType SymbolicLink -Path '{saved}\\secret.txt' -Target '{target}\\secret.txt' "
+                 "-ErrorAction SilentlyContinue | Out-Null")
+        expect_error(lambda: held.get_file(folder, 'inner'), 'file_not_taken')
+        expect_error(lambda: held.get_file(folder, 'elsewhere'), 'file_not_taken')
+        if 'secret.txt' in held.run(f"(Get-ChildItem -Force -LiteralPath '{saved}').Name")['output']:
+            expect_error(lambda: held.get_file(folder, 'secret.txt'), 'file_not_taken')
+        passed.append('A file the session saved comes back whole; a folder, junction or link is not taken')
+        empty = 'acceptance-empty-' + str(int(time.time()))
+        made = held.make_folder(empty)['path']
+        assert held.run(f"Test-Path -PathType Container -LiteralPath '{made}'")['output'].strip() == 'True'
+        passed.append('A folder is made for the session before any file is placed')
+        held.run(f"[IO.Directory]::Delete('{saved}\\elsewhere'); "
+                 f"if (Test-Path -LiteralPath '{saved}\\secret.txt') {{ [IO.File]::Delete('{saved}\\secret.txt') }}; "
+                 f"Remove-Item -Recurse -Force -LiteralPath '{saved}', '{made}', '{target}'")
+    client.describe()
+    expect_error(lambda: client.get_file(folder, name), 'human_control')
+    passed.append('Without the lease no file is taken')
     return passed
 
 

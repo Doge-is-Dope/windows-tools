@@ -1,7 +1,8 @@
 # Protocol
 
 The host serves one Windows session over HTTPS. A controller reaches it on three routes with one bearer token:
-`/mcp` for the tools a model may call, `/connector/control` for the lease, and `/connector/files` to place files, such
+`/mcp` for the tools a model may call, `/connector/control` for the lease, and `/connector/files` to place and take
+files, such
 as a conversation's attachments. A model never sees the last two.
 
 ## Methods
@@ -15,7 +16,8 @@ as a conversation's attachments. A model never sees the last two.
 | `control.heartbeat` | none | Renews the lease |
 | `control.takeover` | none | Hands the session back to the human and stops what is running |
 | `exec.run` | `windows_exec_run` | Runs one PowerShell command to its end and returns how it ended and what it printed |
-| `files.put` | none | Places a file for the session's user (see below) |
+| `files.put` | none | Places a file for the session's user, or makes the folder (see below) |
+| `files.get` | none | Takes a file from the session's user's folder (see below) |
 | none | `browser_*` | Relayed to Chrome DevTools MCP, when installed (see below) |
 
 To add a tool: give `Toolset` a method for it, list it in `rust/host/src/mcp/catalog.rs` with its schema, and call
@@ -68,11 +70,20 @@ statement failed. One command runs at a time; a second waits for the first to en
 
 `PUT /connector/files?folder=<f>&name=<n>&hostInstance=<h>&controlEpoch=<e>` with the file's bytes as the body
 (at most 32 MiB, else HTTP 413) places it as `%LOCALAPPDATA%\WindowsTools\files\<folder>\<name>`, in the user's
-local app data, which by default only the user and administrators can read. A request missing a query field gets
-HTTP 400. Like a command, it runs only
+local app data, which by default only the user and administrators can read. A request missing a query field other
+than `name` gets HTTP 400. Like a command, it runs only
 under the lease for that target, one action at a time, and answers the lease call's envelope with `result`
 `{"path", "written"}`. A file of that name already there is kept as it is (`written` false, the same `path`), so
-what the user or an agent changed in it stays. The name appears only once the file is whole.
+what the user or an agent changed in it stays. The name appears only once the file is whole. The same request without
+`name` and with an empty body makes the folder if it is missing, so the user can save in it before anything is placed,
+and answers `{"path"}`, the folder's full path, or `folder_not_made`. A host that lists `files.get` takes this request;
+an older one answers it HTTP 400.
+
+`GET /connector/files?folder=<f>&name=<n>&hostInstance=<h>&controlEpoch=<e>` takes a file from that folder, under the
+lease like a command. It answers HTTP 200 with the file's bytes, or HTTP 422 with the lease call's envelope saying why
+not: `file_not_found`, `invalid_arguments` (a refused name, or a file over 32 MiB), `file_not_taken` (anything but a
+regular file, such as a link or a folder) or a lease error such as `human_control`. Only a regular file is taken, never
+through a link or junction.
 
 `folder` is 1 to 64 letters, digits, `-` or `_`. A `name` is one file name, refused (`invalid_arguments`) rather than
 renamed when Windows could read it another way: `.` or `..`, a character Windows forbids (`< > : " / \ | ? *` or a

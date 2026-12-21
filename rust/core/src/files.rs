@@ -1,15 +1,17 @@
-//! Files a controller places for the session's user, such as a conversation's attachments. Each
-//! goes in one folder per conversation under `root`, and a file that is there is never replaced,
-//! so what the user or an agent changed in it stays. Names are checked here, not trusted: one a
-//! Windows path could read another way is refused, never renamed.
+//! Files passing between a controller and the session's user, such as a conversation's
+//! attachments one way and what an agent made the other. Each is in one folder per conversation
+//! under `root`, and a file that is there is never replaced, so what the user or an agent changed
+//! in it stays. Names are checked here, not trusted: one a Windows path could read another way is
+//! refused, never renamed. A file is placed or taken only through plain folders, never a link or
+//! junction, and only a regular file is taken.
 use crate::{RpcError, RpcResult, invalid};
 use serde_json::json;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The largest file placed, as the code runner takes.
+/// The largest file placed or taken, as the code runner takes.
 pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
 /// Longest full path, in UTF-16 units: Windows' MAX_PATH less its terminator, so apps that
 /// don't take long paths, such as Office, still open it.
@@ -38,12 +40,70 @@ impl Files {
         if data.len() as u64 > MAX_BYTES {
             return Err(invalid("A file must be at most 32 MiB."));
         }
-        let directory = path.parent().expect("a folder");
-        for each in [&self.root, directory] {
-            real_directory(each).map_err(failed)?;
-        }
-        let written = place(directory, &path, data).map_err(failed)?;
+        let directory = self.directory(folder, true).map_err(failed)?;
+        let written = place(&directory, &path, data).map_err(failed)?;
         Ok(json!({"path": path.to_string_lossy(), "written": written}))
+    }
+
+    /// Makes `folder` if it is missing, so the user can save in it before anything is placed.
+    /// Returns its full path.
+    pub fn folder(&self, folder: &str) -> RpcResult {
+        checked_folder(folder)?;
+        let path = self.directory(folder, true).map_err(|error| {
+            RpcError::unsent(
+                "folder_not_made",
+                &format!("The folder was not made: {error}."),
+            )
+        })?;
+        Ok(json!({"path": path.to_string_lossy()}))
+    }
+
+    /// The bytes of `name` in `folder`: a regular file of at most MAX_BYTES.
+    pub fn get(&self, folder: &str, name: &str) -> Result<Vec<u8>, RpcError> {
+        let path = self.path(folder, name)?;
+        let missing = || {
+            RpcError::unsent(
+                "file_not_found",
+                &format!("There is no {name} in the folder."),
+            )
+        };
+        let refused = |error: io::Error| match error.kind() {
+            io::ErrorKind::NotFound => missing(),
+            _ => RpcError::unsent(
+                "file_not_taken",
+                &format!("The file was not taken: {error}."),
+            ),
+        };
+        self.directory(folder, false).map_err(refused)?;
+        let file = open_unfollowed(&path).map_err(refused)?;
+        let found = file.metadata().map_err(refused)?;
+        if !plain_file(&found) {
+            return Err(RpcError::unsent(
+                "file_not_taken",
+                &format!("{name} is not a regular file: a link, a folder or another kind of file."),
+            ));
+        }
+        let too_big = || invalid(&format!("{name} is over 32 MiB."));
+        if found.len() > MAX_BYTES {
+            return Err(too_big());
+        }
+        let mut data = Vec::new();
+        file.take(MAX_BYTES + 1)
+            .read_to_end(&mut data)
+            .map_err(refused)?;
+        if data.len() as u64 > MAX_BYTES {
+            return Err(too_big()); // it grew while read
+        }
+        Ok(data)
+    }
+
+    /// The conversation's folder, checked plain from the root down; made if missing when `make`.
+    fn directory(&self, folder: &str, make: bool) -> io::Result<PathBuf> {
+        let path = self.root.join(folder);
+        for each in [&self.root, &path] {
+            plain_directory(each, make)?;
+        }
+        Ok(path)
     }
 
     fn path(&self, folder: &str, name: &str) -> Result<PathBuf, RpcError> {
@@ -113,11 +173,11 @@ fn misleading(c: char) -> bool {
     )
 }
 
-/// Makes `path` a directory if it is missing; refuses one that is a link or junction, which
-/// could send the file elsewhere.
-fn real_directory(path: &Path) -> io::Result<()> {
+/// Checks `path` is a directory, made if missing when `make`; refuses one that is a link or
+/// junction, which could lead elsewhere.
+fn plain_directory(path: &Path, make: bool) -> io::Result<()> {
     match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir_all(path),
+        Err(error) if make && error.kind() == io::ErrorKind::NotFound => fs::create_dir_all(path),
         Err(error) => Err(error),
         Ok(found) if found.is_dir() && !found.file_type().is_symlink() => Ok(()),
         Ok(_) => Err(io::Error::other(format!(
@@ -125,6 +185,38 @@ fn real_directory(path: &Path) -> io::Result<()> {
             path.display()
         ))),
     }
+}
+
+/// Opens a file to read without following it if it is a link or junction: Windows opens the
+/// reparse point itself, which `plain_file` then refuses. Elsewhere, where only the tests run, a
+/// link is refused first.
+fn open_unfollowed(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(not(windows))]
+    if fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(io::Error::other(format!("{} is a link", path.display())));
+    }
+    options.open(path)
+}
+
+/// A regular file, and no reparse point of any kind.
+fn plain_file(found: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if found.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    found.is_file()
 }
 
 /// Writes a temporary file, then links it under its name: the name appears whole or not at
@@ -247,6 +339,61 @@ mod tests {
         let big = vec![0u8; MAX_BYTES as usize + 1];
         assert!(files.put("t1", "big.bin", &big).is_err());
         assert!(!files.root.exists());
+    }
+
+    #[test]
+    fn a_file_comes_back_whole_from_a_folder_made_first() {
+        let files = files();
+        let made = files.folder("t1").unwrap();
+        assert!(PathBuf::from(made["path"].as_str().unwrap()).ends_with("t1"));
+        assert_eq!(files.folder("t1").unwrap(), made); // made once, then found
+        fs::write(files.root.join("t1").join("報價單.xlsx"), "長頸鹿").unwrap();
+        assert_eq!(files.get("t1", "報價單.xlsx").unwrap(), "長頸鹿".as_bytes());
+        assert_eq!(
+            files.get("t1", "missing.txt").unwrap_err().code,
+            "file_not_found"
+        );
+        assert_eq!(
+            files.get("t2", "報價單.xlsx").unwrap_err().code,
+            "file_not_found"
+        );
+        assert!(!files.root.join("t2").exists()); // taking makes no folder
+        assert_eq!(
+            files.get("t1", "CON").unwrap_err().code,
+            "invalid_arguments"
+        );
+        assert_eq!(files.folder("../x").unwrap_err().code, "invalid_arguments");
+        fs::create_dir(files.root.join("t1").join("inner")).unwrap();
+        assert_eq!(files.get("t1", "inner").unwrap_err().code, "file_not_taken");
+    }
+
+    #[test]
+    fn a_file_over_the_limit_is_not_taken() {
+        let files = files();
+        files.folder("t1").unwrap();
+        let big = File::create(files.root.join("t1").join("big.bin")).unwrap();
+        big.set_len(MAX_BYTES + 1).unwrap(); // sparse
+        assert_eq!(
+            files.get("t1", "big.bin").unwrap_err().code,
+            "invalid_arguments"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_is_a_link_is_not_taken() {
+        let files = files();
+        files.folder("t1").unwrap();
+        let secret = files.root.with_file_name("secret");
+        fs::write(&secret, "secret").unwrap();
+        std::os::unix::fs::symlink(&secret, files.root.join("t1").join("a.txt")).unwrap();
+        assert_eq!(files.get("t1", "a.txt").unwrap_err().code, "file_not_taken");
+        let elsewhere = files.root.with_file_name("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("b.txt"), "b").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, files.root.join("t2")).unwrap();
+        assert_eq!(files.get("t2", "b.txt").unwrap_err().code, "file_not_taken");
+        assert_eq!(files.folder("t2").unwrap_err().code, "folder_not_made");
     }
 
     #[cfg(unix)]
