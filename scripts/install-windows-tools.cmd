@@ -5,8 +5,8 @@ set "WT_INSTALLER_DIRECTORY=%~dp0"
 set "WT_ADDRESS=%~1"
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -Command ^
   "$ErrorActionPreference = 'Stop';" ^
-  "$version = 'v0.5.0';" ^
-  "$expected = '63fa85a51779ce5510667ebe4c26d36452f750042004867b482670508ba98baf';" ^
+  "$version = 'v0.6.0';" ^
+  "$expected = '30eb39985bc90e60a957be4fa59fb4253a883b307e81a302dc9d5bcb85c7fbd1';" ^
   "$name = 'windows-tools-host.exe';" ^
   "$url = 'https://github.com/Doge-is-Dope/windows-tools/releases/download/' + $version + '/' + $name;" ^
   "$directory = Join-Path $env:LOCALAPPDATA 'Programs\WindowsTools';" ^
